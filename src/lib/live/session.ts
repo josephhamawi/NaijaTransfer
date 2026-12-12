@@ -149,13 +149,33 @@ function attachCandidateSender(
   teardown.add(() => pc.removeEventListener("icecandidate", handler as EventListener));
 }
 
+/**
+ * Listen for the peer's ICE candidates.
+ *
+ * `addIceCandidate` throws InvalidStateError until a remote description
+ * is set. The peer's candidates are often already in Firestore when this
+ * listener starts (the recipient joins after the sender has gathered
+ * everything), so the first snapshot routinely lands before the offer or
+ * answer has been applied. Those candidates are queued and applied by
+ * the returned `flush`, which callers invoke right after
+ * `setRemoteDescription`. Dropping them instead leaves one side with no
+ * remote candidates at all, which only connects on a LAN.
+ */
 function attachCandidateReceiver(
   db: Firestore,
   roomId: string,
   pc: RTCPeerConnection,
   side: typeof SENDER_CANDIDATES | typeof RECIPIENT_CANDIDATES,
   teardown: Teardown
-): void {
+): () => void {
+  const pending: RTCIceCandidateInit[] = [];
+
+  const apply = (init: RTCIceCandidateInit) => {
+    void pc.addIceCandidate(init).catch(() => {
+      /* a candidate we can't use is normal */
+    });
+  };
+
   const unsub: Unsubscribe = onSnapshot(
     fsCollection(roomRef(db, roomId), side),
     (snap) => {
@@ -163,16 +183,14 @@ function attachCandidateReceiver(
         if (change.type !== "added") return;
         const data = change.doc.data();
         if (typeof data.candidate !== "string" || data.candidate.length === 0) return;
-        void pc
-          .addIceCandidate({
-            candidate: data.candidate,
-            sdpMid: data.sdpMid ?? undefined,
-            sdpMLineIndex:
-              typeof data.sdpMLineIndex === "number" ? data.sdpMLineIndex : undefined,
-          })
-          .catch(() => {
-            /* a candidate we can't use is normal */
-          });
+        const init: RTCIceCandidateInit = {
+          candidate: data.candidate,
+          sdpMid: data.sdpMid ?? undefined,
+          sdpMLineIndex:
+            typeof data.sdpMLineIndex === "number" ? data.sdpMLineIndex : undefined,
+        };
+        if (pc.remoteDescription) apply(init);
+        else pending.push(init);
       });
     },
     () => {
@@ -180,6 +198,11 @@ function attachCandidateReceiver(
     }
   );
   teardown.add(unsub);
+
+  return () => {
+    if (!pc.remoteDescription) return;
+    for (const init of pending.splice(0)) apply(init);
+  };
 }
 
 /**
@@ -306,7 +329,13 @@ export async function openSenderSession(opts: {
     channel.binaryType = "arraybuffer";
 
     attachCandidateSender(db, opts.roomId, pc, SENDER_CANDIDATES, teardown);
-    attachCandidateReceiver(db, opts.roomId, pc, RECIPIENT_CANDIDATES, teardown);
+    const flushRemoteCandidates = attachCandidateReceiver(
+      db,
+      opts.roomId,
+      pc,
+      RECIPIENT_CANDIDATES,
+      teardown
+    );
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
@@ -332,7 +361,10 @@ export async function openSenderSession(opts: {
             unsub();
             void pc
               .setRemoteDescription({ type: "answer", sdp: answer })
-              .then(resolve)
+              .then(() => {
+                flushRemoteCandidates();
+                resolve();
+              })
               .catch(() =>
                 reject(
                   new LiveConnectionError(
@@ -409,7 +441,13 @@ export async function openRecipientSession(opts: {
     opts.callbacks.onState("signalling");
 
     attachCandidateSender(db, opts.roomId, pc, RECIPIENT_CANDIDATES, teardown);
-    attachCandidateReceiver(db, opts.roomId, pc, SENDER_CANDIDATES, teardown);
+    const flushRemoteCandidates = attachCandidateReceiver(
+      db,
+      opts.roomId,
+      pc,
+      SENDER_CANDIDATES,
+      teardown
+    );
 
     const channelPromise = new Promise<RTCDataChannel>((resolve) => {
       const handler = (event: RTCDataChannelEvent) => {
@@ -429,6 +467,7 @@ export async function openRecipientSession(opts: {
 
     const applyOffer = async (sdp: string) => {
       await pc.setRemoteDescription({ type: "offer", sdp });
+      flushRemoteCandidates();
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       await updateDoc(roomRef(db, opts.roomId), { answer: answer.sdp ?? "" });
